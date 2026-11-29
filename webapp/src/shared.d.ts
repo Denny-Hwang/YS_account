@@ -41,6 +41,8 @@ declare module '@shared/Budget.js' {
   export function isSpentStatus(status: unknown): boolean
   /** 실제 집행이 끝난 상태인가. active | confirmed */
   export function isSettledStatus(status: unknown): boolean
+  /** 이 거래가 그 달 그 세부예산의 유동비 지출로 세어지는가. envelopeStatus 와 같은 기준. */
+  export function isVariableExpense(tx: Record<string, unknown>, envelope: string, month: string): boolean
 }
 
 declare module '@shared/Parser.js' {

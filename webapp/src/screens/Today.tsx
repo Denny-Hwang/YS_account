@@ -1,13 +1,26 @@
 import { useMemo, useState } from 'react'
-import { envelopeStatus, formatSigned, formatUsd, remainingDaysInclToday, signalGlyph } from '@shared/Budget.js'
+import { envelopeStatus, formatSigned, formatUsd, isVariableExpense, remainingDaysInclToday, signalGlyph } from '@shared/Budget.js'
 import { parseMessage } from '@shared/Parser.js'
 import { classify } from '@shared/Classifier.js'
 import { matchRecurringName } from '@shared/LedgerRules.js'
 import { Bullet, MonthlyBars, Stat } from '../components/Charts'
 import { Card, Empty, Notice } from '../components/Ui'
-import { budgetAmount, categoryOptions, configList, configNumber, monthTransactions, recordParsed, softDeleteTransaction, type Workbook } from '../lib/ledger'
+import {
+  budgetAmount,
+  categoryOptions,
+  configList,
+  configNumber,
+  monthTransactions,
+  patchTransaction,
+  recordParsed,
+  softDeleteTransaction,
+  statusBadge,
+  type SheetRow,
+  type Workbook,
+} from '../lib/ledger'
 import { emergencyFund, recentDaily, savingsPlan } from '../lib/metrics'
 import type { SheetsContext } from '../lib/sheets'
+import { TransactionEditSheet } from './LedgerScreen'
 
 const DETAIL_KEY = 'family-budget.today-detail.v1'
 
@@ -49,6 +62,10 @@ export function Today({
   const [message, setMessage] = useState<{ kind: 'error' | 'info'; text: string } | null>(null)
   // 방금 새로 추가한 행의 id. 잘못 적었을 때 한 번에 되돌릴 수 있게 한다. 확정(confirm)은 되돌리기 대상이 아니다.
   const [lastTxId, setLastTxId] = useState<string | null>(null)
+  // 펼쳐 둔 세부예산. 누르면 이번 달 그 세부예산으로 센 기록이 아래에 나온다.
+  const [openEnvelope, setOpenEnvelope] = useState<string | null>(null)
+  const [editingTx, setEditingTx] = useState<SheetRow | null>(null)
+  const [undoDelete, setUndoDelete] = useState<{ row: SheetRow; previousStatus: string } | null>(null)
 
   const month = today.slice(0, 7)
   const envelopes = configList(workbook.config, 'envelopes')
@@ -64,6 +81,10 @@ export function Today({
       envelope,
       today,
     }),
+    // 막대에 더해진 것과 같은 기준(isVariableExpense)으로 고른 행. 최근 날짜가 위로 온다.
+    rows: transactions
+      .filter((tx) => isVariableExpense(tx as unknown as Record<string, unknown>, envelope, month))
+      .sort((a, b) => String(b.date).slice(0, 10).localeCompare(String(a.date).slice(0, 10))),
   }))
   const leftTotal = statuses.reduce((a, s) => a + s.status.allowanceLeftToday, 0)
   const allowanceTotal = statuses.reduce((a, s) => a + s.status.allowanceToday, 0)
@@ -145,8 +166,34 @@ export function Today({
     }
   }
 
+  async function restoreDeleted() {
+    if (!undoDelete || busy) return
+    setBusy(true)
+    try {
+      await patchTransaction(ctx, workbook, undoDelete.row, { status: undoDelete.previousStatus, updated_by: 'web' })
+      setUndoDelete(null)
+      onChanged()
+    } catch (err) {
+      setMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="viz">
+      {undoDelete && (
+        <Notice kind="info">
+          <span className="row" style={{ gap: 10 }}>
+            <span className="grow">
+              {String(undoDelete.row.merchant) || '항목'} {formatUsd(Math.abs(Number(undoDelete.row.amount_usd) || 0))} 을 지웠습니다.
+            </span>
+            <button className="ghost" style={{ padding: '2px 10px' }} disabled={busy} onClick={() => void restoreDeleted()}>
+              되돌리기
+            </button>
+          </span>
+        </Notice>
+      )}
       {message && (
         <Notice kind={message.kind}>
           <span className="row" style={{ gap: 10 }}>
@@ -236,24 +283,80 @@ export function Today({
         {statuses.length === 0 ? (
           <Empty>Config 탭의 envelopes 가 비어 있습니다. 여기에 적은 것이 유동비 세부예산이 됩니다.</Empty>
         ) : (
-          statuses.map(({ envelope, status }) => (
-            <Bullet
-              key={envelope}
-              label={`${signalGlyph(status.signal)} ${envelope}`}
-              value={status.spentTotal}
-              target={status.budget}
-              pace={status.plannedPaceToDate}
-              hint={
-                <>
-                  오늘 남은 {formatUsd(status.allowanceLeftToday)} · 하루치 {formatUsd(status.allowanceToday)} · 잔액 {formatUsd(status.remaining)} · 계획 대비{' '}
-                  {formatSigned(status.deltaVsPlan)}
-                </>
-              }
-            />
-          ))
+          statuses.map(({ envelope, status, rows }) => {
+            const expanded = openEnvelope === envelope
+            return (
+              <div key={envelope}>
+                <Bullet
+                  label={
+                    <>
+                      {signalGlyph(status.signal)} {envelope}
+                      <span className="meta"> {expanded ? '▴' : '▾'}</span>
+                    </>
+                  }
+                  value={status.spentTotal}
+                  target={status.budget}
+                  pace={status.plannedPaceToDate}
+                  hint={
+                    <>
+                      오늘 남은 {formatUsd(status.allowanceLeftToday)} · 하루치 {formatUsd(status.allowanceToday)} · 잔액 {formatUsd(status.remaining)} · 계획 대비{' '}
+                      {formatSigned(status.deltaVsPlan)}
+                    </>
+                  }
+                  onClick={() => setOpenEnvelope(expanded ? null : envelope)}
+                />
+                {expanded && (
+                  <div className="detail">
+                    {rows.length === 0 ? (
+                      <Empty>{month} 에 {envelope} 로 쓴 기록이 없습니다.</Empty>
+                    ) : (
+                      rows.map((row) => {
+                        const badge = statusBadge(row)
+                        const amount = Number(row.amount_usd) || 0
+                        return (
+                          <div
+                            className="tx"
+                            key={String(row.id) || row._row}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => setEditingTx(row)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') setEditingTx(row)
+                            }}
+                          >
+                            <span className="date">{String(row.date).slice(5, 10)}</span>
+                            <span className="grow ellipsis">
+                              {String(row.merchant) || '(이름 없음)'}
+                              {String(row.memo ?? '').trim() && <span className="meta"> · {String(row.memo)}</span>}
+                              {badge && (
+                                <>
+                                  <br />
+                                  <span className={`pill pill-${badge.tone}`}>{badge.label}</span>
+                                </>
+                              )}
+                            </span>
+                            {/* 환불은 음수 금액이라 + 로 보인다 */}
+                            <span className={`amount ${amount < 0 ? 'income' : 'expense'}${badge ? ' pending' : ''}`}>
+                              {amount < 0 ? '+' : '-'}
+                              {formatUsd(Math.abs(amount))}
+                            </span>
+                          </div>
+                        )
+                      })
+                    )}
+                    <div className="detail-foot">
+                      <span className="meta">
+                        {rows.length > 0 && `${rows.length}건 · 합계 ${formatUsd(status.spentTotal)} · 항목을 누르면 고칠 수 있습니다`}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          })
         )}
         <p className="meta" style={{ marginTop: 10 }}>
-          🟢 계획 안 · 🟡 계획보다 앞서 씀(예산의 10% 이내) · 🔴 그 이상 또는 예산 초과. 회색 트랙이 예산, 색 막대가 실제, 검은 눈금이 오늘까지의 계획 진도입니다.
+          🟢 계획 안 · 🟡 계획보다 앞서 씀(예산의 10% 이내) · 🔴 그 이상 또는 예산 초과. 회색 트랙이 예산, 색 막대가 실제, 검은 눈금이 오늘까지의 계획 진도입니다. 세부예산을 누르면 이번 달 기록이 펼쳐집니다.
         </p>
       </Card>
 
@@ -283,6 +386,21 @@ export function Today({
             }
           />
         </Card>
+      )}
+
+      {editingTx && (
+        <TransactionEditSheet
+          row={editingTx}
+          workbook={workbook}
+          ctx={ctx}
+          onClose={() => setEditingTx(null)}
+          onError={(m) => setMessage({ kind: 'error', text: m })}
+          onDeleted={(row, previousStatus) => setUndoDelete({ row, previousStatus })}
+          onChanged={() => {
+            setEditingTx(null)
+            onChanged()
+          }}
+        />
       )}
 
       <Card title="최근 7일 유동비">
