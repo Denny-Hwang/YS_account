@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { formatUsd } from '@shared/Budget.js'
-import { recurringCertainty } from '@shared/LedgerRules.js'
+import { expectedAmountFor, parseAmountRule, recurringCertainty } from '@shared/LedgerRules.js'
 import { Bullet, RankBars, Stat } from '../components/Charts'
 import { Card, Empty, Notice } from '../components/Ui'
-import { TABS, availableMonths, patchIn, type SheetRow, type Workbook } from '../lib/ledger'
-import { recurringActuals } from '../lib/metrics'
+import { TABS, availableMonths, isReserved, patchIn, patchTransaction, type SheetRow, type Workbook } from '../lib/ledger'
+import { monthIncome, recurringActuals } from '../lib/metrics'
 import type { SheetsContext } from '../lib/sheets'
 
 const STATUS_LABEL: Record<string, string> = {
@@ -20,6 +20,8 @@ export function RecurringScreen({ workbook, ctx, today, onChanged }: { workbook:
   const [month, setMonth] = useState(months[0] ?? today.slice(0, 7))
   const [editing, setEditing] = useState<string | null>(null)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  // income_pct 항목(예: 십일조)의 비율 입력값
+  const [pctDrafts, setPctDrafts] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -43,6 +45,41 @@ export function RecurringScreen({ workbook, ctx, today, onChanged }: { workbook:
     setError(null)
     try {
       await patchIn(ctx, workbook, TABS.recurring, row, patch)
+      setEditing(null)
+      onChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /**
+   * 수입 비율(income_pct:N)을 바꾼다. 정의를 고친 뒤 이번 달 이후 아직 예정·선반영인 원장 행 금액도
+   * 새 비율로 다시 계산한다(봇의 recomputeIncomePct 와 같은 규칙). 확정된 금액은 건드리지 않는다.
+   */
+  async function savePct(row: SheetRow, pctText: string) {
+    const pct = Number(pctText)
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      setError('비율은 0 보다 크고 100 이하인 숫자로 적어 주세요.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const rule = `income_pct:${pct}`
+      await patchIn(ctx, workbook, TABS.recurring, row, { amount_rule: rule })
+      const id = String(row.id).trim()
+      const thisMonth = today.slice(0, 7)
+      const targets = workbook.transactions.filter(
+        (t) => String(t.recurring_id ?? '').trim() === id && isReserved(t) && String(t.date).slice(0, 7) >= thisMonth
+      )
+      for (const t of targets) {
+        const m = String(t.date).slice(0, 7)
+        const amount = expectedAmountFor({ ...row, amount_rule: rule }, m, monthIncome(workbook, m))
+        // income_pct 는 USD 수입 합으로 계산하므로 USD 로 적는다(봇과 같음).
+        await patchTransaction(ctx, workbook, t, { amount, currency: 'USD', amount_usd: amount, updated_by: 'web' })
+      }
       setEditing(null)
       onChanged()
     } catch (err) {
@@ -86,6 +123,9 @@ export function RecurringScreen({ workbook, ctx, today, onChanged }: { workbook:
             const isActive = String(i.row.active).trim().toUpperCase() === 'Y'
             const open = editing === i.id
             const draft = drafts[i.id] ?? String(i.row.expected_amount ?? '')
+            const rule = parseAmountRule(String(i.row.amount_rule ?? ''))
+            const currentPct = rule.type === 'income_pct' ? String(rule.pct) : ''
+            const pctDraft = pctDrafts[i.id] ?? currentPct
             const tolerance = Number(i.row.tolerance_pct) || 0
             const diff = i.actualUsd - i.expectedUsd
             const overTol = i.expectedUsd > 0 && i.actualUsd > 0 && Math.abs(diff / i.expectedUsd) * 100 > tolerance
@@ -116,7 +156,7 @@ export function RecurringScreen({ workbook, ctx, today, onChanged }: { workbook:
                 {open && (
                   <div className="row" style={{ alignItems: 'flex-end', padding: '4px 0 12px' }}>
                     <div className="grow">
-                      <label>예상 금액 ({String(i.row.currency) || 'USD'})</label>
+                      <label>{rule.type === 'income_pct' ? '수입이 없는 달의 대체 금액' : '예상 금액'} ({String(i.row.currency) || 'USD'})</label>
                       <input inputMode="decimal" value={draft} onChange={(e) => setDrafts((d) => ({ ...d, [i.id]: e.target.value }))} />
                     </div>
                     <button className="primary" disabled={busy || draft === String(i.row.expected_amount ?? '')} onClick={() => void save(i.row, { expected_amount: draft === '' ? '' : Number(draft) })}>
@@ -124,6 +164,17 @@ export function RecurringScreen({ workbook, ctx, today, onChanged }: { workbook:
                     </button>
                     <button className="ghost" disabled={busy} onClick={() => void save(i.row, { active: isActive ? 'N' : 'Y' })}>
                       {isActive ? '중지' : '사용'}
+                    </button>
+                  </div>
+                )}
+                {open && rule.type === 'income_pct' && (
+                  <div className="row" style={{ alignItems: 'flex-end', padding: '0 0 12px' }}>
+                    <div className="grow">
+                      <label>그 달 수입의 몇 % (지금 {currentPct}%)</label>
+                      <input inputMode="decimal" value={pctDraft} onChange={(e) => setPctDrafts((d) => ({ ...d, [i.id]: e.target.value }))} />
+                    </div>
+                    <button className="primary" disabled={busy || pctDraft.trim() === '' || Number(pctDraft) === Number(currentPct)} onClick={() => void savePct(i.row, pctDraft)}>
+                      비율 저장
                     </button>
                   </div>
                 )}
