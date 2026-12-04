@@ -22,7 +22,7 @@ import {
   type Workbook,
 } from '../lib/ledger'
 import { weekdayLabel } from '@shared/LedgerRules.js'
-import { incomePlan, paydaySlots, paydaysOf, perCheckOf, type PaydaySlot, type RecurringActual } from '../lib/metrics'
+import { incomePlan, monthIncomeRows, paydaySlots, paydaysOf, perCheckOf, type PaydaySlot, type RecurringActual } from '../lib/metrics'
 import type { SheetsContext } from '../lib/sheets'
 import { TransactionEditSheet } from './LedgerScreen'
 
@@ -35,6 +35,8 @@ export function Income({ workbook, ctx, today, onChanged }: { workbook: Workbook
   const [editing, setEditing] = useState<SheetRow | 'new' | null>(null)
   // 펼쳐 둔 수입원. 누르면 그 달에 이 수입원으로 들어온 기록이 아래에 나온다.
   const [open, setOpen] = useState<string | null>(null)
+  // "이달 전체" 를 펼쳤는지. 펼치면 그 달 수입으로 센 기록이 모두 나온다.
+  const [openAll, setOpenAll] = useState(false)
   const [editingTx, setEditingTx] = useState<SheetRow | null>(null)
   const [undo, setUndo] = useState<{ row: SheetRow; previousStatus: string; label: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -47,6 +49,12 @@ export function Income({ workbook, ctx, today, onChanged }: { workbook: Workbook
   const [undoConfirm, setUndoConfirm] = useState<{ label: string; run: () => Promise<void> } | null>(null)
 
   const plan = incomePlan(workbook, month)
+  const allRows = monthIncomeRows(workbook, month)
+  /** 이 수입 기록이 어느 수입원으로 묶였는지(이름). 어디에도 안 묶이면 빈 문자열. */
+  function sourceNameOf(row: SheetRow): string {
+    const hit = plan.sources.find((src) => src.rows.some((r) => r._row === row._row))
+    return hit ? hit.name : ''
+  }
   const diff = plan.actualTotal - plan.expectedTotal
 
   async function toggleActive(row: SheetRow) {
@@ -125,7 +133,7 @@ export function Income({ workbook, ctx, today, onChanged }: { workbook: Workbook
 
       <Card>
         <div className="row">
-          <select value={month} onChange={(e) => { setMonth(e.target.value); setOpen(null) }} style={{ maxWidth: 160 }}>
+          <select value={month} onChange={(e) => { setMonth(e.target.value); setOpen(null); setOpenAll(false) }} style={{ maxWidth: 160 }}>
             {months.map((m) => (
               <option key={m} value={m}>{m}</option>
             ))}
@@ -138,8 +146,51 @@ export function Income({ workbook, ctx, today, onChanged }: { workbook: Workbook
           <Stat label="차이" value={`${diff >= 0 ? '+' : '-'}${formatUsd(Math.abs(diff))}`} size="md" tone={diff < 0 ? 'muted' : 'good'} />
         </div>
         <div style={{ marginTop: 10 }}>
-          <Bullet label="이달 전체" value={plan.actualTotal} target={plan.expectedTotal} tone="income" />
+          <Bullet
+            label={
+              <>
+                이달 전체<span className="meta"> {openAll ? '▴' : '▾'}</span>
+              </>
+            }
+            value={plan.actualTotal}
+            target={plan.expectedTotal}
+            tone="income"
+            onClick={() => setOpenAll(!openAll)}
+          />
         </div>
+        {openAll && (
+          <div className="detail">
+            {allRows.length === 0 ? (
+              <Empty>{month} 에 들어온 수입 기록이 없습니다.</Empty>
+            ) : (
+              allRows.map((row) => (
+                <div
+                  className="tx"
+                  key={String(row.id) || row._row}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setEditingTx(row)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') setEditingTx(row)
+                  }}
+                >
+                  <span className="date">{String(row.date).slice(5, 10)}</span>
+                  <span className="grow ellipsis">
+                    {String(row.merchant) || String(row.category) || '(이름 없음)'}
+                    {sourceNameOf(row) && <span className="meta"> · {sourceNameOf(row)}</span>}
+                    {String(row.memo ?? '').trim() && <span className="meta"> · {String(row.memo)}</span>}
+                  </span>
+                  <span className="amount income">+{formatUsd(Number(row.amount_usd) || 0)}</span>
+                </div>
+              ))
+            )}
+            <div className="detail-foot">
+              <span className="meta">
+                {allRows.length > 0 && `${allRows.length}건 · 합계 ${formatUsd(plan.actualTotal)} · 항목을 누르면 고칠 수 있습니다`}
+              </span>
+            </div>
+          </div>
+        )}
       </Card>
 
       <Card title="수입원별">
