@@ -12,6 +12,7 @@ import { Period } from './screens/Period'
 import { RecurringScreen } from './screens/RecurringScreen'
 import { Report } from './screens/Report'
 import { Setup } from './screens/Setup'
+import { Tithe } from './screens/Tithe'
 import { Today } from './screens/Today'
 
 type Screen =
@@ -21,6 +22,7 @@ type Screen =
   | 'income'
   | 'report'
   | 'period'
+  | 'tithe'
   | 'more'
   | 'recurring'
   | 'debts'
@@ -35,6 +37,7 @@ const TITLES: Record<Screen, string> = {
   income: '수입',
   report: '리포트',
   period: '기간',
+  tithe: '십일조',
   more: '더보기',
   recurring: '고정비',
   debts: '부채',
@@ -62,6 +65,7 @@ function clock(ts: number): string {
 }
 
 const MORE_ITEMS: Array<{ id: Screen; label: string; hint: string }> = [
+  { id: 'tithe', label: '십일조', hint: '이달 수입 기준 십일조 계산(고정비의 비율), 낸 금액과 비교, 올해 누적' },
   { id: 'period', label: '기간', hint: '기간을 골라 수입·지출 합계, 수입원·카테고리별, 거래 목록' },
   { id: 'recurring', label: '고정비', hint: '정기 항목의 예상 금액과 이번 달 확정 여부' },
   { id: 'debts', label: '부채', hint: '남은 원금과 월 상환액' },
@@ -288,6 +292,7 @@ export function App() {
         <Income workbook={workbook} ctx={ctx} today={today} onChanged={reload} />
       )}
       {ready && screen === 'report' && <Report workbook={workbook} today={today} onOpenPeriod={() => setScreen('period')} />}
+      {ready && screen === 'tithe' && <Tithe workbook={workbook} ctx={ctx} today={today} onChanged={reload} />}
       {ready && screen === 'period' && <Period workbook={workbook} ctx={ctx} today={today} onChanged={reload} />}
       {ready && screen === 'recurring' && (
         <RecurringScreen workbook={workbook} ctx={ctx} today={today} onChanged={reload} />

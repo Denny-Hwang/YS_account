@@ -361,3 +361,66 @@ export function assetsHistory(wb: Workbook) {
     .map(([date, total]) => ({ date, total: r2(total) }))
     .sort((a, b) => a.date.localeCompare(b.date))
 }
+
+/** 그 달 수입으로 센 원장 행(monthIncome 과 같은 기준). 최근 날짜가 위로 온다. */
+export function monthIncomeRows(wb: Workbook, month: string): SheetRow[] {
+  return wb.transactions
+    .filter((t) => isCounted(t) && monthOf(t) === month && String(t.type) === 'income')
+    .sort((a, b) => dayOf(b).localeCompare(dayOf(a)) || b._row - a._row)
+}
+
+/**
+ * 십일조 정의. Recurring 에서 amount_rule 이 income_pct 인 항목을 찾는다.
+ * 이름에 "십일조" 가 들어간 것, 그다음 사용 중(active=Y)인 것을 먼저 고른다. 없으면 null.
+ */
+export function titheDefinition(wb: Workbook): { row: SheetRow; id: string; name: string; category: string; pct: number } | null {
+  const candidates = wb.recurring.filter((r) => parseAmountRule(String(r.amount_rule ?? '')).type === 'income_pct')
+  if (!candidates.length) return null
+  const score = (r: SheetRow) =>
+    (String(r.name).includes('십일조') ? 2 : 0) + (String(r.active).trim().toUpperCase() === 'Y' ? 1 : 0)
+  const row = candidates.slice().sort((a, b) => score(b) - score(a))[0]
+  const pct = Number(parseAmountRule(String(row.amount_rule)).pct) || 10
+  return { row, id: String(row.id).trim(), name: String(row.name) || '십일조', category: String(row.category).trim(), pct }
+}
+
+export interface TitheMonth {
+  month: string
+  /** 그 달 들어온 수입(USD). */
+  income: number
+  /** 수입 × 비율. 내야 할 십일조. */
+  due: number
+  /** 실제로 낸 금액(집행된 행만). */
+  paid: number
+  /** 아직 예정·선반영인 금액. 낸 것으로 세지 않는다. */
+  pending: number
+  /** due - paid. 양수면 덜 냈다. */
+  balance: number
+  paidRows: SheetRow[]
+}
+
+/**
+ * 달마다 수입의 N% 와 실제로 낸 십일조를 비교한다.
+ * 낸 금액: 십일조 정의(recurring_id)로 묶인 행, 또는 같은 카테고리로 적힌 지출 중 집행된 것(active·confirmed).
+ */
+export function titheReport(wb: Workbook, months: string[], pct: number, def: { id: string; category: string } | null): TitheMonth[] {
+  return months.map((month) => {
+    const income = monthIncome(wb, month)
+    const hits = def
+      ? wb.transactions.filter((t) => {
+          if (monthOf(t) !== month || String(t.status) === 'deleted') return false
+          if (String(t.recurring_id ?? '').trim() === def.id) return true
+          return (
+            def.category !== '' &&
+            String(t.type) === 'expense' &&
+            !String(t.recurring_id ?? '').trim() &&
+            String(t.category ?? '').trim() === def.category
+          )
+        })
+      : []
+    const paidRows = hits.filter(isSettled).sort((a, b) => dayOf(b).localeCompare(dayOf(a)))
+    const paid = r2(paidRows.reduce((a, t) => a + usd(t), 0))
+    const pending = r2(hits.filter((t) => !isSettled(t)).reduce((a, t) => a + usd(t), 0))
+    const due = r2((income * pct) / 100)
+    return { month, income, due, paid, pending, balance: r2(due - paid), paidRows }
+  })
+}
